@@ -2,7 +2,7 @@
 import json
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # 打包成 exe 時，config/ 與 WorkReports/ 放在 exe 旁邊
@@ -17,6 +17,10 @@ DEFAULT_SETTINGS = {
     "show_progress": True,  # 主視窗是否顯示分類進度（主視窗的「顯示進度」勾選框）
     "show_preview": True,  # 主視窗清單下方是否顯示預覽（主視窗的「顯示預覽」勾選框）
     "show_hours": True,  # 主視窗分類樹是否顯示當天時數（分類樹下方的「顯示時數」勾選框）
+    # 以下只存在這台電腦，不跟著備份同步；分類用 uuid 記，改名、搬位置都不會跑掉
+    "hidden_categories": [],  # 隱藏的分類（子分類跟著隱藏）：分類樹與清單不顯示
+    "show_hidden_categories": False,  # 分類樹下方的「顯示隱藏的分類」勾選框
+    "category_history": {},  # {分類 uuid: 是否顯示歷史訊息}；沒設定的沿用上層，最上層預設不顯示
 }
 
 DEFAULT_INSTRUCTIONS = """\
@@ -76,6 +80,9 @@ class Settings:
     show_progress: bool = True
     show_preview: bool = True
     show_hours: bool = True
+    hidden_categories: list = field(default_factory=list)
+    show_hidden_categories: bool = False
+    category_history: dict = field(default_factory=dict)
 
     def save(self, key: str, value):
         """把一個設定寫回 settings.json（其他內容不動），同時更新這個物件。"""
@@ -127,6 +134,11 @@ def load_settings(config_dir: Path = CONFIG_DIR) -> Settings:
         show_progress=bool(raw["show_progress"]),
         show_preview=bool(raw["show_preview"]),
         show_hours=bool(raw["show_hours"]),
+        hidden_categories=[u for u in raw["hidden_categories"] if isinstance(u, str)]
+        if isinstance(raw["hidden_categories"], list) else [],
+        show_hidden_categories=bool(raw["show_hidden_categories"]),
+        category_history={k: bool(v) for k, v in raw["category_history"].items()}
+        if isinstance(raw["category_history"], dict) else {},
     )
 
 

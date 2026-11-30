@@ -749,6 +749,25 @@ class Database:
         roots = self.root_map()
         return counted_minutes(entries, lambda i: roots.get(i, i))
 
+    def ended_before(self, day: str) -> list[Entry]:
+        """歷史訊息：每件工作（同一條延續鏈）最後一筆在 day 以前的，回傳那最後一筆。
+        完成、取消，還有沒完成但沒帶入的都算；已經帶入到 day（或更晚）的不算。"""
+        roots = self.root_map()
+        rows = self.conn.execute(
+            f"SELECT id, date FROM entries WHERE {LIVE}"
+            " ORDER BY date, start_date, start_time, time, created_at, id").fetchall()
+        last = {}
+        for r in rows:
+            last[roots.get(r["id"], r["id"])] = (r["id"], r["date"])
+        ids = [i for i, d in last.values() if d < day]
+        if not ids:
+            return []
+        marks = ",".join("?" * len(ids))
+        found = self.conn.execute(
+            f"SELECT * FROM entries WHERE id IN ({marks}) ORDER BY date DESC, start_date DESC, start_time DESC, id DESC",
+            ids).fetchall()
+        return [self._load(r) for r in found]
+
     def day_hours(self, day: str) -> tuple[list[Entry], dict[int, int]]:
         """這一天實際花的時間：時段和這天重疊的紀錄（不管記在哪一天）與每筆落在這天的分鐘數。
         同一件工作起訖相同的（帶入的）只算一次，所以隔天帶入但還沒改時段的紀錄不會把前一天的時間再算一次。"""
