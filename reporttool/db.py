@@ -210,6 +210,19 @@ def span_minutes(start_date: str, start: str, end_date: str, end: str) -> int:
     return days * 24 * 60 + duration_minutes(start, end)
 
 
+def minutes_on_day(entry: "Entry", day: str) -> int:
+    """時段落在 day（00:00~24:00）的分鐘數；跨午夜的時段各天只算自己那段。"""
+    start_date, start, end_date, end = entry.span_key
+    base = date_cls.fromisoformat(day)
+
+    def offset(d: str, clock: str) -> int:
+        h, m = clock.split(":")
+        return (date_cls.fromisoformat(d) - base).days * 24 * 60 + int(h) * 60 + int(m)
+
+    lo, hi = offset(start_date, start), offset(end_date, end)
+    return max(0, min(hi, 24 * 60) - max(lo, 0))
+
+
 def is_date(value) -> bool:
     if not (isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)):
         return False
@@ -735,6 +748,35 @@ class Database:
         """見 counted_minutes()：同一件工作起訖相同的紀錄只算一次。"""
         roots = self.root_map()
         return counted_minutes(entries, lambda i: roots.get(i, i))
+
+    def ended_before(self, day: str) -> list[Entry]:
+        """歷史訊息：每件工作（同一條延續鏈）最後一筆在 day 以前的，回傳那最後一筆。
+        完成、取消，還有沒完成但沒帶入的都算；已經帶入到 day（或更晚）的不算。"""
+        roots = self.root_map()
+        rows = self.conn.execute(
+            f"SELECT id, date FROM entries WHERE {LIVE}"
+            " ORDER BY date, start_date, start_time, time, created_at, id").fetchall()
+        last = {}
+        for r in rows:
+            last[roots.get(r["id"], r["id"])] = (r["id"], r["date"])
+        ids = [i for i, d in last.values() if d < day]
+        if not ids:
+            return []
+        marks = ",".join("?" * len(ids))
+        found = self.conn.execute(
+            f"SELECT * FROM entries WHERE id IN ({marks}) ORDER BY date DESC, start_date DESC, start_time DESC, id DESC",
+            ids).fetchall()
+        return [self._load(r) for r in found]
+
+    def day_hours(self, day: str) -> tuple[list[Entry], dict[int, int]]:
+        """這一天實際花的時間：時段和這天重疊的紀錄（不管記在哪一天）與每筆落在這天的分鐘數。
+        同一件工作起訖相同的（帶入的）只算一次，所以隔天帶入但還沒改時段的紀錄不會把前一天的時間再算一次。"""
+        rows = self.conn.execute(
+            f"SELECT * FROM entries WHERE start_date <= ? AND end_date >= ? AND {LIVE}"
+            " ORDER BY date, start_date, start_time, time, created_at, id", (day, day)).fetchall()
+        entries = [self._load(r) for r in rows]
+        counted = self.counted_minutes(entries)
+        return entries, {e.id: minutes_on_day(e, day) if counted[e.id] else 0 for e in entries}
 
     def entries_for_date(self, date: str) -> list[Entry]:
         return self.entries_between(date, date)

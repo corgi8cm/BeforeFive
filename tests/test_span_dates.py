@@ -160,10 +160,49 @@ def test_sidebar_hours_count_same_span_once(qapp, carried, tmp_path):
     from reporttool.ui.main_window import ALL, SIDE_HOURS, SIDEBAR_KEY, SIDE_NAME, MainWindow
     db = carried
     win = MainWindow(db, load_settings(tmp_path / "config"))
-    win.date_edit.setDate(QDate(2026, 11, 3))
     item = next(win.sidebar.topLevelItem(i) for i in range(win.sidebar.topLevelItemCount())
                 if win.sidebar.topLevelItem(i).data(SIDE_NAME, SIDEBAR_KEY) == ALL)
-    assert item.text(SIDE_HOURS) == "6h"  # 這天兩筆：帶入的 4h ＋ 收尾 2h
+    # 每天只算時段落在那天的部分：跨午夜的 4h 分成 10-31 的 2h、11-01 的 2h（帶入的同一段不重複算）；
+    # 11-02 只有帶入、時段在前兩天的紀錄，所以是 0；11-03 只算收尾的 2h
+    for day, hours in ((QDate(2026, 10, 31), "2h"), (QDate(2026, 11, 1), "2h"), (QDate(2026, 11, 2), ""),
+                       (QDate(2026, 11, 3), "2h")):
+        win.date_edit.setDate(day)
+        assert item.text(SIDE_HOURS) == hours, day
+
+
+def test_sidebar_hours_after_carrying_over_finished_subcategory(qapp, tmp_path):
+    """子分類的工作完成了，隔天帶入其他的：前一天的時數不變，隔天不會只剩帶入那件前一天的時數。"""
+    from PySide6.QtCore import QDate, Qt
+
+    from reporttool.config import load_settings
+    from reporttool.ui.main_window import SIDE_HOURS, SIDEBAR_KEY, MainWindow
+    db = Database(tmp_path / "data")
+    dev = db.categories()[0][0]
+    a, b = db.add_category("子A", dev), db.add_category("子B", dev)
+    db.save_entry(Entry(None, "2026-11-16", "11:00", "A 做完", "done", title="A", category_id=a,
+                        start="09:00", end="11:00"))
+    db.save_entry(Entry(None, "2026-11-16", "14:00", "B 進行中", "doing", title="B", category_id=b,
+                        start="13:00", end="14:00"))
+    (carried_b,) = db.carry_over("2026-11-16", "2026-11-17", "09:00")
+    win = MainWindow(db, load_settings(tmp_path / "config"))
+
+    def hours():
+        found = {}
+        for item in win.sidebar.findItems("", Qt.MatchContains | Qt.MatchRecursive, 0):
+            found[item.data(0, SIDEBAR_KEY)] = item.text(SIDE_HOURS)
+        return found[dev], found[a], found[b]
+
+    win.date_edit.setDate(QDate(2026, 11, 16))
+    assert hours() == ("3h", "2h", "1h")
+    win.date_edit.setDate(QDate(2026, 11, 17))
+    assert hours() == ("", "", "")  # 帶入但還沒改時段：不把 11-16 的 1h 再算一次
+    e = db.get_entry(carried_b)
+    e.start, e.end, e.start_date, e.end_date = "10:00", "11:30", "2026-11-17", "2026-11-17"
+    db.save_entry(e)
+    win.refresh()
+    assert hours() == ("1.5h", "", "1.5h")
+    win.date_edit.setDate(QDate(2026, 11, 16))
+    assert hours() == ("3h", "2h", "1h")
 
 
 # ---- 甘特圖 ----

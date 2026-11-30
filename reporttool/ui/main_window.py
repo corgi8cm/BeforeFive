@@ -37,6 +37,8 @@ ALL_LABEL = "全部"
 UNCATEGORIZED_LABEL = "未分類"
 GROUP_KEY = Qt.UserRole + 1  # 群組標題記住自己的 key，用來保留展開／收合狀態
 SIDEBAR_KEY = Qt.UserRole + 2
+HISTORY_ROLE = Qt.UserRole + 3  # 清單中的歷史訊息（過去沒帶入到這天的工作）
+HISTORY_COLOR = "#8a8a8a"
 PRIORITY_COLORS = {1: "#d64545", 2: "#e08a00"}
 CATEGORY_COL, CONTENT_COL = 3, 5
 SIDE_NAME, SIDE_PRIORITY, SIDE_COUNT, SIDE_HOURS, SIDE_PROGRESS = 0, 1, 2, 3, 4
@@ -49,32 +51,76 @@ def sort_entries(entries: list[Entry]) -> list[Entry]:
 
 @dataclass
 class Group:
-    """清單中的一個分類群組：直接屬於它的紀錄，以及有紀錄的子分類。"""
+    """清單中的一個分類群組：直接屬於它的紀錄、歷史訊息，以及有紀錄的子分類。"""
     category: Category
     entries: list[Entry]
     children: list["Group"] = field(default_factory=list)
+    history: list[Entry] = field(default_factory=list)
 
     @property
     def count(self) -> int:
+        """這一天的筆數（不含歷史訊息）。"""
         return len(self.entries) + sum(g.count for g in self.children)
 
+    @property
+    def shown(self) -> bool:
+        return bool(self.entries or self.history or any(g.shown for g in self.children))
 
-def outline(entries: list[Entry], nodes: list[Category], root_id=None) -> tuple[list[Entry], list[Group]]:
-    """依分類樹分組。回傳（直接屬於 root_id 的紀錄, 子分類群組）；沒有紀錄的分類不列出，分類順序照手動排序。"""
+
+def outline(entries: list[Entry], nodes: list[Category], root_id=None,
+            history: list[Entry] = ()) -> tuple[list[Entry], list[Group]]:
+    """依分類樹分組。回傳（直接屬於 root_id 的紀錄, 子分類群組）；沒有紀錄也沒有歷史訊息的分類不列出，
+    分類順序照手動排序。直接屬於 root_id 的歷史訊息由呼叫端另外處理。"""
     by_category: dict = {}
     for e in entries:
         by_category.setdefault(e.category_id, []).append(e)
+    past: dict = {}
+    for e in history:
+        past.setdefault(e.category_id, []).append(e)
     children: dict = {}
     for node in nodes:
         children.setdefault(node.parent_id, []).append(node)
 
     def build(node: Category) -> Group:
-        subgroups = [g for g in (build(c) for c in children.get(node.id, [])) if g.count]
-        return Group(node, sort_entries(by_category.get(node.id, [])), subgroups)
+        subgroups = [g for g in (build(c) for c in children.get(node.id, [])) if g.shown]
+        return Group(node, sort_entries(by_category.get(node.id, [])), subgroups, past.get(node.id, []))
 
     direct = sort_entries(by_category.get(root_id, [])) if root_id is not None else []
-    groups = [g for g in (build(n) for n in children.get(root_id, [])) if g.count]
+    groups = [g for g in (build(n) for n in children.get(root_id, [])) if g.shown]
     return direct, groups
+
+
+def hidden_categories(nodes: list[Category], hidden_uuids) -> set[int]:
+    """設成隱藏的分類與它們底下所有子分類的 id。"""
+    hidden_uuids = set(hidden_uuids)
+    by_id = {n.id: n for n in nodes}
+    result = set()
+    for n in nodes:
+        cur, seen = n, set()
+        while cur is not None and cur.id not in seen:
+            seen.add(cur.id)
+            if cur.uuid in hidden_uuids:
+                result.add(n.id)
+                break
+            cur = by_id.get(cur.parent_id)
+    return result
+
+
+def history_categories(nodes: list[Category], prefs: dict) -> set[int]:
+    """要顯示歷史訊息的分類 id：自己有設定就照自己的，沒有就沿用上層，最上層預設不顯示。"""
+    by_id = {n.id: n for n in nodes}
+    result = set()
+    for n in nodes:
+        cur, seen, on = n, set(), False
+        while cur is not None and cur.id not in seen:
+            seen.add(cur.id)
+            if cur.uuid in prefs:
+                on = prefs[cur.uuid]
+                break
+            cur = by_id.get(cur.parent_id)
+        if on:
+            result.add(n.id)
+    return result
 
 
 ENTRY_MIME = "application/x-reporttool-entry-ids"
@@ -185,6 +231,8 @@ class MainWindow(QMainWindow):
         self._quick_dialog = None
         self._search_dialog = None
         self._nodes: list[Category] = []
+        self._hidden_set: set[int] = set()  # 設成隱藏的分類（含子分類）
+        self._history_on: set[int] = set()  # 要顯示歷史訊息的分類
         self.setWindowTitle(f"下班前 v{__version__}")
         self.resize(1100, 600)
 
@@ -242,7 +290,8 @@ class MainWindow(QMainWindow):
         self.sidebar.setColumnWidth(SIDE_PRIORITY, 30)
         self.sidebar.setColumnWidth(SIDE_COUNT, 34)
         self.sidebar.setColumnWidth(SIDE_HOURS, 48)
-        self.sidebar.headerItem().setToolTip(SIDE_HOURS, "這一天（含子分類）紀錄的時數加總；時段重疊的各自計算")
+        self.sidebar.headerItem().setToolTip(
+            SIDE_HOURS, "這一天（含子分類）實際花的時數：只算時段落在這天的部分；帶入但沒改時段的不重複算；時段重疊的各自計算")
         self.sidebar.setColumnWidth(SIDE_PROGRESS, 112)
         self.sidebar.currentItemChanged.connect(lambda *_: self.refresh())
         self.sidebar.itemDoubleClicked.connect(self._sidebar_double_clicked)
@@ -258,7 +307,7 @@ class MainWindow(QMainWindow):
         self.tree.setDragEnabled(True)
         self.tree.setDragDropMode(QAbstractItemView.DragOnly)
         # 雙擊群組標題是展開／收合，只有雙擊紀錄才編輯
-        self.tree.itemDoubleClicked.connect(lambda item, _c: self.edit_selected() if self._entry_id(item) else None)
+        self.tree.itemDoubleClicked.connect(self._entry_double_clicked)
         self._collapsed = set()
         self.tree.itemCollapsed.connect(lambda item: self._collapsed.add(item.data(0, GROUP_KEY)))
         self.tree.itemExpanded.connect(lambda item: self._collapsed.discard(item.data(0, GROUP_KEY)))
@@ -280,9 +329,14 @@ class MainWindow(QMainWindow):
         side_buttons.addStretch()
         self.hours_box = QCheckBox("顯示時數")
         self.hours_box.setChecked(settings.show_hours)
-        self.hours_box.setToolTip("在分類樹顯示這一天各分類（含子分類）的時數；時段重疊的紀錄各自計算")
+        self.hours_box.setToolTip("在分類樹顯示這一天各分類（含子分類）實際花的時數（只算時段落在這天的部分）；時段重疊的紀錄各自計算")
         self.hours_box.toggled.connect(self._toggle_hours)
         side_buttons.addWidget(self.hours_box)
+        self.hidden_box = QCheckBox("顯示隱藏的分類")
+        self.hidden_box.setChecked(settings.show_hidden_categories)
+        self.hidden_box.setToolTip("隱藏的分類以灰字出現在分類樹，清單也會列出它們的紀錄；在分類上按右鍵可以取消隱藏")
+        self.hidden_box.toggled.connect(self._toggle_show_hidden)
+        side_buttons.addWidget(self.hidden_box)
         side_panel = QWidget()
         side_layout = QVBoxLayout(side_panel)
         side_layout.setContentsMargins(0, 0, 0, 0)
@@ -358,6 +412,8 @@ class MainWindow(QMainWindow):
         """分類有變動時重建左邊的分類樹，並盡量保留目前的選擇。"""
         current = self.selected_category()
         self._nodes = self.db.category_tree()
+        self._hidden_set = hidden_categories(self._nodes, self.settings.hidden_categories)
+        self._history_on = history_categories(self._nodes, self.settings.category_history)
         self.sidebar.blockSignals(True)
         self.sidebar.clear()
         all_item = QTreeWidgetItem([ALL_LABEL])
@@ -365,12 +421,23 @@ class MainWindow(QMainWindow):
         self.sidebar.addTopLevelItem(all_item)
         items = {ALL: all_item}
         for node in self._nodes:
+            if node.id in self._hidden_set and not self.hidden_box.isChecked():
+                continue
             item = QTreeWidgetItem([node.name])
             item.setData(SIDE_NAME, SIDEBAR_KEY, node.id)
             show_priority(item, SIDE_PRIORITY, node.priority)
             item.setData(SIDE_PROGRESS, PROGRESS_ROLE, node.progress)
             item.setData(SIDE_PROGRESS, SETTABLE_ROLE, True)
-            item.setToolTip(SIDE_NAME, node.label)
+            notes = []
+            if node.id in self._hidden_set:
+                notes.append("已隱藏")
+                item.setForeground(SIDE_NAME, QColor(HISTORY_COLOR))
+                font = QFont(item.font(SIDE_NAME))
+                font.setItalic(True)
+                item.setFont(SIDE_NAME, font)
+            if node.id in self._history_on:
+                notes.append("顯示歷史訊息")
+            item.setToolTip(SIDE_NAME, node.label + (f"（{'、'.join(notes)}）" if notes else ""))
             item.setToolTip(SIDE_PROGRESS, "雙擊設定進度，或在分類上按右鍵")
             parent = items.get(node.parent_id)
             if parent is not None and node.parent_id is not None:
@@ -406,9 +473,12 @@ class MainWindow(QMainWindow):
     def _update_sidebar_counts(self, entries: list[Entry]):
         """每個分類（含子分類）在這一天的紀錄數與時數。"""
         parents = {n.id: n.parent_id for n in self._nodes}
+        entries = [e for e in entries if not self._is_hidden(e)]
         counts, none_count, all_count = roll_up(entries, parents)
-        counted = self.db.counted_minutes(entries)  # 同一件工作起訖相同的只算一次
-        minutes, none_minutes, all_minutes = roll_up(entries, parents, lambda e: counted[e.id])
+        # 時數只算時段落在這一天的部分（不管紀錄記在哪天）；帶入但還沒改時段的不會把前一天的時間再算一次
+        spanned, on_day = self.db.day_hours(self.current_date)
+        spanned = [e for e in spanned if not self._is_hidden(e)]
+        minutes, none_minutes, all_minutes = roll_up(spanned, parents, lambda e: on_day[e.id])
         counts.update({ALL: all_count, UNCATEGORIZED: none_count})
         minutes.update({ALL: all_minutes, UNCATEGORIZED: none_minutes})
         it = QTreeWidgetItemIterator(self.sidebar)
@@ -418,6 +488,44 @@ class MainWindow(QMainWindow):
             it.value().setText(SIDE_COUNT, str(n) if n else "")
             it.value().setText(SIDE_HOURS, hours_text(m) if m else "")
             it += 1
+
+    @property
+    def _hidden(self) -> set[int]:
+        """現在要藏起來的分類：「顯示隱藏的分類」打勾時一個都不藏。"""
+        return set() if self.hidden_box.isChecked() else self._hidden_set
+
+    def _is_hidden(self, entry: Entry) -> bool:
+        return entry.category_id in self._hidden
+
+    def _node(self, category_id):
+        return next((n for n in self._nodes if n.id == category_id), None)
+
+    def set_category_hidden(self, category_id: int, hidden: bool):
+        """隱藏（或取消隱藏）分類，子分類跟著；只存在這台電腦的設定。"""
+        node = self._node(category_id)
+        if node is None:
+            return
+        uuids = [u for u in self.settings.hidden_categories if u != node.uuid]
+        if hidden:
+            uuids.append(node.uuid)
+        self.settings.save("hidden_categories", uuids)
+        self.reload_categories()
+
+    def set_category_history(self, category_id: int, show: bool):
+        """這個分類（與沒有自己設定的子分類）要不要顯示歷史訊息。和上層一樣時不另外記，之後跟著上層。"""
+        node = self._node(category_id)
+        if node is None:
+            return
+        prefs = {k: v for k, v in self.settings.category_history.items() if k != node.uuid}
+        inherited = node.parent_id in history_categories(self._nodes, prefs) if node.parent_id else False
+        if show != inherited:
+            prefs[node.uuid] = show
+        self.settings.save("category_history", prefs)
+        self.reload_categories()
+
+    def _toggle_show_hidden(self, checked: bool):
+        self.settings.save("show_hidden_categories", checked)
+        self.reload_categories()
 
     def _toggle_hours(self, checked: bool):
         self.settings.save("show_hours", checked)
@@ -458,6 +566,20 @@ class MainWindow(QMainWindow):
                 menu.addAction("設定進度…", self.edit_category_progress)
             menu.addAction("新增子分類…", self.add_child_category)
             menu.addAction("刪除分類…", self.delete_category)
+            menu.addSeparator()
+            history = menu.addAction("顯示歷史訊息", lambda: self.set_category_history(key, key not in self._history_on))
+            history.setCheckable(True)
+            history.setChecked(key in self._history_on)
+            history.setToolTip("在清單這個分類的紀錄下面，列出過去沒帶入到這天的工作（每件只列最後一筆）")
+            node = self._node(key)
+            own = node is not None and node.uuid in self.settings.hidden_categories
+            by_parent = key in self._hidden_set and not own
+            hide = menu.addAction("隱藏這個分類（上層已隱藏）" if by_parent else "隱藏這個分類",
+                                  lambda: self.set_category_hidden(key, not own))
+            hide.setCheckable(True)
+            hide.setChecked(key in self._hidden_set)
+            hide.setEnabled(not by_parent)
+            menu.setToolTipsVisible(True)
             menu.addSeparator()
         menu.addAction("管理分類與標籤…", self.manage)
         menu.exec(self.sidebar.viewport().mapToGlobal(pos))
@@ -519,6 +641,8 @@ class MainWindow(QMainWindow):
     # ---- 右邊紀錄清單 ----
 
     def _visible(self, entry, key) -> bool:
+        if self._is_hidden(entry):
+            return False
         if key in (None, ALL):
             return True
         if key == UNCATEGORIZED:
@@ -564,6 +688,26 @@ class MainWindow(QMainWindow):
         item.setData(0, Qt.UserRole, e.id)
         return item
 
+    def _history_item(self, e: Entry) -> QTreeWidgetItem:
+        """歷史訊息：灰字、時段前面標出日期；雙擊跳到那一天。"""
+        item = self._entry_item(e)
+        item.setData(0, HISTORY_ROLE, True)
+        item.setText(0, f"{e.date[5:] if e.date[:4] == self.current_date[:4] else e.date}｜{item.text(0)}")
+        for col in range(self.tree.columnCount()):
+            if col != 2:  # 狀態欄保留狀態色
+                item.setForeground(col, QColor(HISTORY_COLOR))
+        item.setToolTip(0, f"歷史訊息：記在 {e.date}，之後沒有帶入。雙擊跳到那一天")
+        return item
+
+    def _history_group(self, parent, entries: list[Entry], key) -> QTreeWidgetItem | None:
+        if not entries:
+            return None
+        item = self._group_item(parent, "歷史", len(entries), ("hist", key))
+        item.setForeground(0, QColor(HISTORY_COLOR))
+        item.setToolTip(0, "過去沒帶入到這天的工作，每件只列最後一筆（新的在上面）；不算進筆數與時數")
+        item.addChildren([self._history_item(e) for e in entries])
+        return item
+
     def _group_item(self, parent, title: str, count: int, key, progress=None) -> QTreeWidgetItem:
         show = progress is not None and self.progress_box.isChecked()
         text = f"{title}（{count}）" + (f"　進度 {progress}%" if show else "")
@@ -585,6 +729,7 @@ class MainWindow(QMainWindow):
             item = self._group_item(parent, g.category.name, g.count, ("cat", g.category.id), g.category.progress)
             item.addChildren([self._entry_item(e) for e in g.entries])
             self._add_groups(item, g.children)
+            self._history_group(item, g.history, g.category.id)
 
     def refresh(self):
         self.tree.clear()
@@ -595,14 +740,19 @@ class MainWindow(QMainWindow):
         self.progress_btn.setEnabled(is_category)
         self.child_btn.setEnabled(is_category)
         entries = [e for e in day_entries if self._visible(e, key)]
+        past = [e for e in self.db.ended_before(self.current_date)
+                if e.category_id in self._history_on and self._visible(e, key)] if self._history_on else []
         grouped = self.group_box.isChecked() and key != UNCATEGORIZED
-        self.tree.setRootIsDecorated(grouped)
+        self.tree.setRootIsDecorated(grouped or bool(past))
         self.tree.setColumnHidden(CATEGORY_COL, grouped)  # 分組時分類就是群組標題，不用重複
         if not grouped:
             self.tree.addTopLevelItems([self._entry_item(e) for e in sort_entries(entries)])
+            self._history_group(None, past, ALL)
         else:
-            direct, groups = outline(entries, self._nodes, None if key == ALL else key)
+            root = None if key == ALL else key
+            direct, groups = outline(entries, self._nodes, root, past)
             self.tree.addTopLevelItems([self._entry_item(e) for e in direct])
+            self._history_group(None, [e for e in past if root is not None and e.category_id == root], root)
             self._add_groups(None, groups)
             uncategorized = [e for e in entries if e.category_id is None] if key == ALL else []
             if uncategorized:
@@ -633,6 +783,16 @@ class MainWindow(QMainWindow):
             return text
         lines = [f"{e.date[5:]} [{STATUS_LABELS[e.status]}] {e.summary}" for e in history[-5:]]
         return text + "\n\n先前進度：\n" + "\n".join(lines)
+
+    def _entry_double_clicked(self, item, _column=0):
+        """雙擊紀錄是編輯；雙擊歷史訊息是跳到那一天。群組標題是展開／收合。"""
+        entry_id = self._entry_id(item)
+        if not entry_id:
+            return
+        if item.data(0, HISTORY_ROLE):
+            self.go_to_entry(entry_id)
+        else:
+            self.edit_selected()
 
     @staticmethod
     def _entry_id(item):
@@ -731,11 +891,13 @@ class MainWindow(QMainWindow):
         entry = self.db.get_entry(entry_id)
         if entry is None:
             return
+        if self._is_hidden(entry):  # 在隱藏的分類裡：先把隱藏的分類顯示出來
+            self.hidden_box.setChecked(True)
         if not self._visible(entry, self.selected_category()):
             self.select_category(ALL)
         self.date_edit.setDate(QDate.fromString(entry.date, "yyyy-MM-dd"))  # 日期沒變時不會觸發 refresh
         for item in self.entry_items():
-            if self._entry_id(item) == entry_id:
+            if self._entry_id(item) == entry_id and not item.data(0, HISTORY_ROLE):
                 parent = item.parent()
                 while parent:  # 收合的群組要展開才看得到
                     parent.setExpanded(True)
