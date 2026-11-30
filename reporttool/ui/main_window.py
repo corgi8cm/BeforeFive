@@ -242,7 +242,8 @@ class MainWindow(QMainWindow):
         self.sidebar.setColumnWidth(SIDE_PRIORITY, 30)
         self.sidebar.setColumnWidth(SIDE_COUNT, 34)
         self.sidebar.setColumnWidth(SIDE_HOURS, 48)
-        self.sidebar.headerItem().setToolTip(SIDE_HOURS, "這一天（含子分類）紀錄的時數加總；時段重疊的各自計算")
+        self.sidebar.headerItem().setToolTip(
+            SIDE_HOURS, "這一天（含子分類）實際花的時數：只算時段落在這天的部分；帶入但沒改時段的不重複算；時段重疊的各自計算")
         self.sidebar.setColumnWidth(SIDE_PROGRESS, 112)
         self.sidebar.currentItemChanged.connect(lambda *_: self.refresh())
         self.sidebar.itemDoubleClicked.connect(self._sidebar_double_clicked)
@@ -280,7 +281,7 @@ class MainWindow(QMainWindow):
         side_buttons.addStretch()
         self.hours_box = QCheckBox("顯示時數")
         self.hours_box.setChecked(settings.show_hours)
-        self.hours_box.setToolTip("在分類樹顯示這一天各分類（含子分類）的時數；時段重疊的紀錄各自計算")
+        self.hours_box.setToolTip("在分類樹顯示這一天各分類（含子分類）實際花的時數（只算時段落在這天的部分）；時段重疊的紀錄各自計算")
         self.hours_box.toggled.connect(self._toggle_hours)
         side_buttons.addWidget(self.hours_box)
         side_panel = QWidget()
@@ -407,8 +408,9 @@ class MainWindow(QMainWindow):
         """每個分類（含子分類）在這一天的紀錄數與時數。"""
         parents = {n.id: n.parent_id for n in self._nodes}
         counts, none_count, all_count = roll_up(entries, parents)
-        counted = self.db.counted_minutes(entries)  # 同一件工作起訖相同的只算一次
-        minutes, none_minutes, all_minutes = roll_up(entries, parents, lambda e: counted[e.id])
+        # 時數只算時段落在這一天的部分（不管紀錄記在哪天）；帶入但還沒改時段的不會把前一天的時間再算一次
+        spanned, on_day = self.db.day_hours(self.current_date)
+        minutes, none_minutes, all_minutes = roll_up(spanned, parents, lambda e: on_day[e.id])
         counts.update({ALL: all_count, UNCATEGORIZED: none_count})
         minutes.update({ALL: all_minutes, UNCATEGORIZED: none_minutes})
         it = QTreeWidgetItemIterator(self.sidebar)
