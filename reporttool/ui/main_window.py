@@ -368,6 +368,7 @@ class MainWindow(QMainWindow):
         # 清單下方的預覽：選取紀錄的完整內容與歷程
         self.preview = HistoryPreview(db)
         self.preview.open_history.connect(self.show_history)
+        self.preview.open_entry.connect(self.go_to_entry)
         self.preview.setVisible(settings.show_preview)
         self.tree.currentItemChanged.connect(lambda item, _prev: self.preview.show_entry(self._entry_id(item)))
         right = QSplitter(Qt.Vertical)
@@ -1123,7 +1124,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self, "匯入完成",
             f"新增 {stats['added']} 筆、更新 {stats['updated']} 筆、刪除 {stats['deleted']} 筆紀錄，"
-            f"分類變動 {stats['categories']} 個。")
+            f"分類變動 {stats['categories']} 個、連結變動 {stats['links']} 個。")
 
     def open_output_dir(self):
         self.settings.output_dir.mkdir(parents=True, exist_ok=True)

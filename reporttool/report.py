@@ -81,6 +81,15 @@ def format_entry_line(entry: Entry, image_refs: list[str], since: str | None = N
     return f"- {head} {entry_body(entry, image_refs, since, change)}"
 
 
+def link_line(db: Database, entry: Entry) -> str:
+    """「\n  🔗 關聯：【A】（進行中）、【B】（完成）」：這件工作連到的與被連到的工作（含開頭換行）；沒有連結時空字串。"""
+    links = db.links_for(entry.id)
+    if not links:
+        return ""
+    names = "、".join(f"【{l.other.title or l.other.summary}】（{STATUS_LABELS[l.other.status]}）" for l in links)
+    return f"\n  🔗 關聯：{names}"
+
+
 def image_definitions(definitions: list[str]) -> str:
     """放在檔案最後的圖片引用定義，前面空一行。"""
     return "\n" + "\n".join(definitions) + "\n" if definitions else ""
@@ -217,7 +226,7 @@ def _write_entries(db: Database, entries: list[Entry], folder: Path,
                 resize_image(img.src, folder / img.filename, max_side)
                 definitions.append(img.definition)
         lines.append((entry, format_entry_line(entry, [img.md_ref for img in images], continued_since(db, entry),
-                                               change_for(db, entry))))
+                                               change_for(db, entry)) + link_line(db, entry)))
     return lines, definitions
 
 
@@ -302,7 +311,7 @@ def format_work(db: Database, work: Work, refs: dict[int, list[str]]) -> str:
     first = work.entries[0]
     since = continued_since(db, first)
     if len(work.entries) == 1:
-        line = format_entry_line(first, refs[first.id], since, change_for(db, first))
+        line = format_entry_line(first, refs[first.id], since, change_for(db, first)) + link_line(db, first)
         return f"- [{day_tag(first.date)}]" + line[2:]
 
     head = work.head
@@ -314,7 +323,7 @@ def format_work(db: Database, work: Work, refs: dict[int, list[str]]) -> str:
     if since:
         line += f"（延續自 {since[5:]}）"
     total = f"，合計 {hours_text(work.minutes)}" if work.minutes else ""
-    line += f"（範圍內 {len(work.entries)} 筆{total}）"
+    line += f"（範圍內 {len(work.entries)} 筆{total}）" + link_line(db, head)
     for e in work.entries:
         # 每一筆只寫日期、時段、狀態；標題和工作名稱不同時才寫。前後內容都列出來了，比較只寫摘要
         sub_head = f"[{day_tag(e.date)}][{report_span(e)}][{STATUS_LABELS[e.status]}]"
