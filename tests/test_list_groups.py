@@ -258,3 +258,44 @@ def test_delete_multiple_selected(win, monkeypatch):
     win.delete_selected()
     assert "確定刪除這 2 筆紀錄？" in asked[0]
     assert sorted(e.summary for e in win.db.entries_for_date(DATE)) == ["修登入頁", "寫測試", "整理架構", "整理筆記"]
+
+
+def test_follow_ups_stay_with_their_source(qapp, tmp_path):
+    """同一天追加的進度和前一則綁在一起；整組位置照最新那則的優先度，改了也不會拆開。"""
+    db = Database(tmp_path / "data")
+
+    def add(title, priority, start, carried=None, category_id=None):
+        return db.save_entry(Entry(None, DATE, start, title + "內容", "doing", title=title, priority=priority,
+                                   start=start, end=start, carried_from=carried, category_id=category_id))
+
+    a = add("A 工作", 3, "09:00")
+    add("B 工作", 2, "09:30")
+    add("C 工作", 4, "10:00")
+    a2 = add("A 工作", 3, "11:00", carried=a)
+    titles = lambda: [x.title for x in sort_entries(db.entries_for_date(DATE))]
+    assert titles() == ["B 工作", "A 工作", "A 工作", "C 工作"]
+
+    e = db.get_entry(a2)
+    e.priority = 5  # 追加的進度改成最不急：整組跟著最新那則移到最後，仍然綁在一起
+    db.save_entry(e)
+    assert titles() == ["B 工作", "C 工作", "A 工作", "A 工作"]
+    e.priority = 1
+    db.save_entry(e)
+    ordered = sort_entries(db.entries_for_date(DATE))
+    assert [x.title for x in ordered] == ["A 工作", "A 工作", "B 工作", "C 工作"]
+    assert [x.id for x in ordered[:2]] == [a, a2]  # 組內依時間：前一則在上、追加的在下
+
+    a3 = add("A 工作", 4, "12:00", carried=a2)  # 再追加一則：整組照最新（a3）的優先度 4
+    assert [x.id for x in sort_entries(db.entries_for_date(DATE)) if x.title == "A 工作"] == [a, a2, a3]
+    assert titles() == ["B 工作", "A 工作", "A 工作", "A 工作", "C 工作"]
+
+    dev = db.categories()[0][0]  # 改了分類的追加進度各自留在自己的分類
+    e = db.get_entry(a3)
+    e.category_id = dev
+    db.save_entry(e)
+    win = MainWindow(db, load_settings(tmp_path / "config"))
+    win.date_edit.setDate(QDate.fromString(DATE, "yyyy-MM-dd"))
+    outline_now = tree_outline(win)
+    assert outline_now[0][0].startswith("開發") and outline_now[0][1] == ["↪ A 工作"]
+    unc = outline_now[-1][1]
+    assert unc == ["A 工作", "↪ A 工作", "B 工作", "C 工作"]  # 未分類那組照 a2（優先 1）排到最前
