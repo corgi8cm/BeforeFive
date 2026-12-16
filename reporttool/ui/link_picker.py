@@ -44,7 +44,8 @@ class LinkPicker(QDialog):
         self.exclude_roots = {roots.get(i, i) for i in exclude if i is not None}
         self.today = today or date.today().isoformat()
         self.setWindowTitle(title)
-        self.resize(720, 460)
+        self.setMinimumWidth(820)  # 日期、狀態、分類、工作四欄都看得到
+        self.resize(1040, 540)
 
         self.box = QLineEdit()
         self.box.setPlaceholderText("搜尋標題、內容、tag、分類…（空白分隔多個詞，#詞 只找 tag）")
