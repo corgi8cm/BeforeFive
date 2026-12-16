@@ -783,6 +783,23 @@ class Database:
         ids = {r["uuid"]: r["id"] for r in self.conn.execute("SELECT id, uuid FROM entries")}
         return {u: roots.get(i, i) for u, i in ids.items()}, roots
 
+    def link_pairs(self) -> list[tuple[int, int, str]]:
+        """所有還在的連結，換成兩端的整件工作：[(from 的 root id, to 的 root id, kind)]，同一組只留一個。
+        兩端是同一件工作、或有一端整件都被刪除的不算。"""
+        work_of, _roots = self._link_ends()
+        alive = {r["id"] for r in self.conn.execute(f"SELECT id FROM entries WHERE {LIVE}")}
+        alive_roots = {_roots.get(i, i) for i in alive}
+        result, seen = [], set()
+        for r in self.conn.execute(f"SELECT * FROM links WHERE {LIVE} ORDER BY created_at, id"):
+            a, b = work_of.get(r["from_uuid"]), work_of.get(r["to_uuid"])
+            if a is None or b is None or a == b or a not in alive_roots or b not in alive_roots:
+                continue
+            key = (r["kind"], a, b) if r["kind"] == "block" else (r["kind"], *sorted((a, b)))
+            if key not in seen:
+                seen.add(key)
+                result.append((a, b, r["kind"]))
+        return result
+
     def links_for(self, entry_id: int | None) -> list[Link]:
         """這件工作（整條延續鏈）的所有連結：連到別的工作的，以及被別的工作連到的。
         對方顯示成那件工作最新的一則；對方整件都被刪除的不列出。依對方最新那則的日期，新的在前。"""

@@ -122,13 +122,15 @@ def links_html(db: Database, entry_id: int) -> str:
     title = f"⛔ 還在等 {len(waiting)} 件工作" if waiting else "🔗 連結"
     background = "#fdeaea" if waiting else "#eef4ff"
     return (f'<table width="100%" cellpadding="6" style="background:{background};"><tr><td>'
-            f'<b>{title}（共 {len(links)} 個連結）</b><br>' + "<br>".join(rows) + '</td></tr></table>')
+            f'<b>{title}（共 {len(links)} 個連結）</b>　<a href="graph:{entry_id}">🕸 看關係圖</a><br>'
+            + "<br>".join(rows) + '</td></tr></table>')
 
 
 class HistoryPreview(QWidget):
     """主視窗清單下方的預覽：選取一筆紀錄，顯示它的完整內容；延續的工作顯示整條歷程。"""
     open_history = Signal(int)
     open_entry = Signal(int)  # 點了連結：跳到那筆紀錄
+    open_graph = Signal(int)  # 點了「看關係圖」
 
     EMPTY = "選取一筆紀錄，這裡會顯示完整內容；延續的工作會列出每一天的進度（新的在上面）。"
 
@@ -170,9 +172,9 @@ class HistoryPreview(QWidget):
         self.view.setHtml(links_html(self.db, entry_id) + chain_html(self.db, chain, entry_id if len(chain) > 1 else None))
 
     def _anchor_clicked(self, url: QUrl):
-        if url.scheme() == "entry":
+        if url.scheme() in ("entry", "graph"):
             if url.path().isdigit():
-                self.open_entry.emit(int(url.path()))
+                (self.open_entry if url.scheme() == "entry" else self.open_graph).emit(int(url.path()))
         else:
             QDesktopServices.openUrl(url)
 

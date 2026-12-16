@@ -23,6 +23,7 @@ from ..slides import export_slides
 from ..sync import BundleError, export_bundle, import_bundle, live_counts
 from .changes_dialog import ChangesDialog
 from .gantt_dialog import GanttDialog
+from .graph_dialog import GraphDialog
 from .history_view import HistoryDialog, HistoryPreview
 from .entry_dialog import STATUS_COLORS, EntryDialog, confirm_blocked, notify_unblocked
 from .manage_dialog import (
@@ -371,6 +372,7 @@ class MainWindow(QMainWindow):
         self.preview = HistoryPreview(db)
         self.preview.open_history.connect(self.show_history)
         self.preview.open_entry.connect(self.go_to_entry)
+        self.preview.open_graph.connect(self.open_graph)
         self.preview.setVisible(settings.show_preview)
         self.tree.currentItemChanged.connect(lambda item, _prev: self.preview.show_entry(self._entry_id(item)))
         right = QSplitter(Qt.Vertical)
@@ -398,6 +400,8 @@ class MainWindow(QMainWindow):
         self.search_box.returnPressed.connect(lambda: self.open_search(self.search_box.text()))
         bottom.addWidget(self.search_box)
         bottom.addWidget(button("📈 甘特圖", lambda: self.open_gantt(),"把一天或一段期間的紀錄畫成甘特圖，可以存成 PNG"))
+        bottom.addWidget(button("🕸 關係圖", lambda: self.open_graph(),
+                                "以選取的工作為中心，畫出它和連結、卡住它、被它卡住的工作"))
         QShortcut(QKeySequence.Find, self, activated=lambda: (self.search_box.setFocus(), self.search_box.selectAll()))
         bottom.addStretch()
         bottom.addWidget(button("管理分類與標籤", self.manage))
@@ -892,6 +896,7 @@ class MainWindow(QMainWindow):
         menu.addAction("追加今日進度…", self.follow_up_selected)
         history = menu.addAction("查看歷程…", lambda: self.show_history(entry_id))
         history.setEnabled(len(self.db.chain(entry_id)) > 1)
+        menu.addAction("🕸 關係圖…", lambda: self.open_graph(entry_id))
         menu.addAction("編輯…", self.edit_selected)
         menu.addAction("刪除", self.delete_selected)
         menu.exec(self.tree.viewport().mapToGlobal(pos))
@@ -922,6 +927,17 @@ class MainWindow(QMainWindow):
         gantt.entry_activated.connect(self.go_to_entry)
         gantt.show()
         return gantt
+
+    def open_graph(self, entry_id: int | None = None) -> GraphDialog | None:
+        """另開關係圖視窗，以這件（預設是選取的）工作為中心；雙擊方塊跳到那件工作。"""
+        entry_id = entry_id or self._selected_id()
+        if entry_id is None:
+            QMessageBox.information(self, "關係圖", "先在清單選一筆紀錄，關係圖會以它為中心。")
+            return None
+        graph = GraphDialog(self.db, entry_id, self.settings.output_dir, self)
+        graph.entry_activated.connect(self.go_to_entry)
+        graph.show()
+        return graph
 
     def go_to_entry(self, entry_id: int):
         """跳到這筆紀錄的那一天並選取它；目前的分類篩選看不到它時改成「全部」。"""
