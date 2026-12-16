@@ -251,7 +251,7 @@ def test_migrates_v9_database(tmp_path):
 
 def test_bundle_round_trip_with_dates(carried, tmp_path):
     data = snapshot(carried)
-    assert data["version"] == 5
+    assert data["version"] == 6
     dst = Database(tmp_path / "other")
     merge(dst, data, lambda rel: None)
     assert snapshot(dst)["entries"] == data["entries"]

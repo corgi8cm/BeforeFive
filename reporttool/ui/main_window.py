@@ -16,7 +16,7 @@ from .. import __version__
 from ..changes import changes_for
 from ..config import Settings, load_instructions
 from ..db import (
-    STATUS_ICONS, STATUS_LABELS, Category, Database, Entry, hours_text, roll_up, same_level_key, span_text,
+    STATUS_ICONS, STATUS_LABELS, UNFINISHED, Category, Database, Entry, hours_text, roll_up, same_level_key, span_text,
 )
 from ..report import generate_range_report, generate_report
 from ..slides import export_slides
@@ -24,7 +24,7 @@ from ..sync import BundleError, export_bundle, import_bundle, live_counts
 from .changes_dialog import ChangesDialog
 from .gantt_dialog import GanttDialog
 from .history_view import HistoryDialog, HistoryPreview
-from .entry_dialog import STATUS_COLORS, EntryDialog
+from .entry_dialog import STATUS_COLORS, EntryDialog, confirm_blocked, notify_unblocked
 from .manage_dialog import (
     PRIORITY_CHOICES, ManageDialog, ProgressDialog, ask_category_priority, delete_category_with_confirm, show_priority,
 )
@@ -255,6 +255,8 @@ class MainWindow(QMainWindow):
         self._nodes: list[Category] = []
         self._hidden_set: set[int] = set()  # 設成隱藏的分類（含子分類）
         self._history_on: set[int] = set()  # 要顯示歷史訊息的分類
+        self._blocked: dict[int, list[Entry]] = {}  # 被卡住的工作 root id → 卡住它的工作（refresh 時算）
+        self._roots: dict[int, int] = {}
         self.setWindowTitle(f"下班前 v{__version__}")
         self.resize(1100, 600)
 
@@ -688,6 +690,8 @@ class MainWindow(QMainWindow):
         first_line = e.summary
         if e.carried_from:
             first_line = "↪ " + first_line
+        if self._waiting_on(e):
+            first_line = "⛔ " + first_line
         n_img = len(e.images)
         n_ai = sum(i.include for i in e.images)
         img_text = f"{n_img}" + (f"（{n_ai} 給 AI）" if n_ai != n_img else "") if n_img else ""
@@ -756,6 +760,7 @@ class MainWindow(QMainWindow):
 
     def refresh(self):
         self.tree.clear()
+        self._blocked, self._roots = self.db.blocked_map()
         day_entries = self.db.entries_for_date(self.current_date)
         self._update_sidebar_counts(day_entries)
         key = self.selected_category()
@@ -799,8 +804,17 @@ class MainWindow(QMainWindow):
             f"{self.current_date}{scope}：共 {len(entries)} 筆　" +
             "　".join(f"{STATUS_LABELS[s]} {counts[s]}" for s in STATUS_LABELS if counts[s]))
 
+    def _waiting_on(self, entry: Entry) -> list[Entry]:
+        """還沒完成、而且正被別的工作卡住時，卡住它的工作。"""
+        if entry.status not in UNFINISHED:
+            return []
+        return self._blocked.get(self._roots.get(entry.id, entry.id), [])
+
     def _tooltip(self, entry) -> str:
         text = f"【{entry.title}】\n{entry.text}" if entry.title else entry.text
+        waiting = self._waiting_on(entry)
+        if waiting:
+            text = "⛔ 等待：" + "、".join(f"【{b.summary}】（{STATUS_LABELS[b.status]}）" for b in waiting) + "\n\n" + text
         history = self.db.history(entry.id)
         if not history:
             return text
@@ -944,8 +958,13 @@ class MainWindow(QMainWindow):
         self.preview.setVisible(checked)
 
     def set_status(self, entry_id: int, status: str):
+        """右鍵改狀態：還被卡住時先提醒；完成或取消後列出因此可以繼續的工作。"""
+        entry = self.db.get_entry(entry_id)
+        if entry is None or not confirm_blocked(self, self.db.blockers(entry_id), status):
+            return
         self.db.set_status(entry_id, status)
         self.refresh()
+        notify_unblocked(self, self.db, entry_id, entry.status)
 
     # ---- 新增／編輯／刪除 ----
 

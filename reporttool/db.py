@@ -30,7 +30,8 @@ DEFAULT_CATEGORIES = ("開發", "會議", "支援", "行政", "其他")
 PRIORITIES = (1, 2, 3, 4, 5)  # 1 最優先
 DEFAULT_PRIORITY = 3
 SCHEMA_VERSION = 11
-LINK_KINDS = ("link",)  # 紀錄之間的關係：link＝互相關聯
+# 紀錄之間的關係：link＝互相關聯；block＝from 那件工作被 to 那件卡住，要等它完成（或取消）才能繼續
+LINK_KINDS = ("link", "block")
 CATEGORY_SEP = " › "
 CATEGORY_NAMESPACE = uuid.UUID("7d4f2a3e-5b1c-4e8a-9f60-2c3d4e5f6a7b")
 
@@ -129,6 +130,16 @@ class Link:
     kind: str
     outgoing: bool  # True：這件工作連到對方；False：對方連到這件工作
     other: "Entry"  # 對方那件工作最新的一則
+
+    @property
+    def waiting(self) -> bool:
+        """這件工作正被對方卡住：對方還沒完成或取消。"""
+        return self.kind == "block" and self.outgoing and self.other.status in UNFINISHED
+
+    @property
+    def resolved(self) -> bool:
+        """block 已經解除（對方完成或取消了）。"""
+        return self.kind == "block" and self.other.status not in UNFINISHED
 
 
 @dataclass
@@ -807,15 +818,56 @@ class Database:
         roots = self.root_map()
         if roots.get(a.id, a.id) == roots.get(b.id, b.id):
             raise ValueError("不能連到同一件工作")
-        if any(l.kind == kind and roots.get(l.other.id, l.other.id) == roots.get(b.id, b.id)
-               for l in self.links_for(a.id)):
-            raise ValueError(f"已經連到【{b.summary}】了")
+        target = roots.get(b.id, b.id)
+        for l in self.links_for(a.id):
+            if l.kind != kind or roots.get(l.other.id, l.other.id) != target:
+                continue
+            if kind == "link":
+                raise ValueError(f"已經連到【{b.summary}】了")
+            if l.outgoing:
+                raise ValueError(f"已經標記被【{b.summary}】卡住了")
+            raise ValueError(f"【{b.summary}】正等著這件工作，不能再互相卡住")
         now, link_uuid = utc_now(), new_uuid()
         with self.conn:
             self.conn.execute(
                 "INSERT INTO links (uuid, from_uuid, to_uuid, kind, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (link_uuid, a.uuid, b.uuid, kind, now, now))
         return link_uuid
+
+    def _latest_by_root(self) -> tuple[dict[int, "Entry"], dict[int, int]]:
+        """（{root id: 那件工作最新的一則}, root_map），只算沒被刪除的紀錄。"""
+        roots = self.root_map()
+        rows = self.conn.execute(
+            f"SELECT id FROM entries WHERE {LIVE} ORDER BY date, start_date, start_time, time, id").fetchall()
+        last = {roots.get(r["id"], r["id"]): r["id"] for r in rows}
+        return {root: self.get_entry(i) for root, i in last.items()}, roots
+
+    def blocked_map(self) -> tuple[dict[int, list["Entry"]], dict[int, int]]:
+        """（{被卡住的工作 root id: 卡住它、還沒完成的工作（最新那則）}, root_map），清單一次算好用。"""
+        latest, roots = self._latest_by_root()
+        ids = {r["uuid"]: r["id"] for r in self.conn.execute("SELECT id, uuid FROM entries")}
+        result: dict[int, list[Entry]] = {}
+        for r in self.conn.execute(f"SELECT * FROM links WHERE kind='block' AND {LIVE} ORDER BY created_at, id"):
+            if r["from_uuid"] not in ids or r["to_uuid"] not in ids:
+                continue
+            a, b = roots.get(ids[r["from_uuid"]]), roots.get(ids[r["to_uuid"]])
+            blocker = latest.get(b)
+            if a in latest and a != b and blocker is not None and blocker.status in UNFINISHED:
+                if all(x.id != blocker.id for x in result.get(a, [])):
+                    result.setdefault(a, []).append(blocker)
+        return result, roots
+
+    def blockers(self, entry_id: int | None) -> list["Entry"]:
+        """卡住這件工作、還沒完成（或取消）的工作，各自最新的一則。"""
+        return [l.other for l in self.links_for(entry_id) if l.waiting]
+
+    def unblocked_by(self, entry_id: int) -> list["Entry"]:
+        """這件工作完成或取消後，因此可以繼續的工作（還沒完成、也沒有被別的工作卡住），各自最新的一則。"""
+        me = self.get_entry(entry_id)
+        if me is None or me.status in UNFINISHED:
+            return []
+        waiting = [l.other for l in self.links_for(entry_id) if l.kind == "block" and not l.outgoing]
+        return [w for w in waiting if w.status in UNFINISHED and not self.blockers(w.id)]
 
     def remove_link(self, link_uuid: str):
         """移除連結（兩邊都不再顯示），留 tombstone 讓同步帶到別台。"""

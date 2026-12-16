@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..db import (
-    DEFAULT_PRIORITY, PRIORITIES, STATUS_LABELS, STATUSES, Database, Entry, Image, parse_clock, parse_tags, resolve_span,
+    DEFAULT_PRIORITY, PRIORITIES, STATUS_LABELS, STATUSES, UNFINISHED, Database, Entry, Image, parse_clock, parse_tags, resolve_span,
     snap_clock, span_text,
 )
 from .category_picker import CategoryPicker
@@ -20,6 +20,33 @@ from .category_picker import CategoryPicker
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"}
 STATUS_COLORS = {"todo": "#6b7580", "doing": "#2f6fd6", "waiting": "#e08a00", "review": "#8a4fd1",
                  "done": "#2e9d5b", "cancelled": "#a0a0a0"}
+
+
+BLOCK_WARN_STATUSES = ("doing", "done")  # 還被卡住時，改成這些狀態要先確認
+
+
+def confirm_blocked(parent, blockers: list[Entry], status: str) -> bool:
+    """還被別的工作卡住時要改成進行中／完成：先提醒，使用者確定才繼續。沒被卡住直接 True。"""
+    if status not in BLOCK_WARN_STATUSES or not blockers:
+        return True
+    names = "\n".join(f"・【{b.summary}】（{STATUS_LABELS[b.status]}）" for b in blockers)
+    answer = QMessageBox.question(
+        parent, "還在等其他工作",
+        f"這件工作還被下面的工作卡住：\n{names}\n\n仍然要改成「{STATUS_LABELS[status]}」嗎？",
+        QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+    return answer == QMessageBox.Yes
+
+
+def notify_unblocked(parent, db: Database, entry_id: int, before: str | None):
+    """這件工作剛完成或取消（before 是改之前的狀態，新紀錄是 None）：列出因此可以繼續的工作。"""
+    entry = db.get_entry(entry_id)
+    if entry is None or entry.status in UNFINISHED or (before is not None and before not in UNFINISHED):
+        return
+    ready = db.unblocked_by(entry_id)
+    if ready:
+        names = "\n".join(f"・【{w.summary}】（{STATUS_LABELS[w.status]}）" for w in ready)
+        QMessageBox.information(parent, "可以繼續了", f"【{entry.summary}】{STATUS_LABELS[entry.status]}了，"
+                                                     f"下面的工作不用再等它：\n{names}")
 
 
 def now_parts() -> tuple[str, str]:
@@ -322,19 +349,26 @@ class EntryDialog(QDialog):
         self.strip = ImageStrip()
 
         # 連結：連到別的工作（整件工作，之後帶入、追加進度都還連著）；存檔時才寫入
-        self.links: list[dict] = []  # {"uuid": 既有連結的 uuid 或 None（新加的）, "other": Entry, "outgoing": bool}
+        # {"uuid": 既有連結的 uuid 或 None（新加的）, "kind": "link"／"block", "other": Entry, "outgoing": bool}
+        self.links: list[dict] = []
         self.removed_links: list[str] = []
         self.link_list = QListWidget()
-        self.link_list.setMaximumHeight(64)
-        self.link_list.setToolTip("→ 這件工作連到的；← 連到這件工作的。兩邊都看得到，在任一邊移除就兩邊都沒了")
+        self.link_list.setMaximumHeight(72)
+        self.link_list.setToolTip("→ 這件工作連到的、← 連到這件工作的；⛔ 等待：被它卡住，它完成或取消就解除；"
+                                  "⛔ 卡住：它在等這件工作。兩邊都看得到，在任一邊移除就兩邊都沒了")
         add_link = QPushButton("加入連結…")
         add_link.setAutoDefault(False)
         add_link.clicked.connect(self.pick_link)
-        self.remove_link_btn = QPushButton("移除連結")
+        add_block = QPushButton("被卡住…")
+        add_block.setAutoDefault(False)
+        add_block.setToolTip("標記這件工作要等另一件工作完成（或取消）才能繼續")
+        add_block.clicked.connect(self.pick_blocker)
+        self.remove_link_btn = QPushButton("移除")
         self.remove_link_btn.setAutoDefault(False)
         self.remove_link_btn.clicked.connect(self.remove_selected_link)
         link_buttons = QVBoxLayout()
         link_buttons.addWidget(add_link)
+        link_buttons.addWidget(add_block)
         link_buttons.addWidget(self.remove_link_btn)
         link_buttons.addStretch()
         link_row = QHBoxLayout()
@@ -378,7 +412,7 @@ class EntryDialog(QDialog):
         self._load(entry)
         source = entry or follow_up_of  # 追加進度是同一件工作，沿用它的連結
         for link in (db.links_for(source.id) if source else []):
-            self.links.append({"uuid": link.uuid, "other": link.other, "outgoing": link.outgoing})
+            self.links.append({"uuid": link.uuid, "kind": link.kind, "other": link.other, "outgoing": link.outgoing})
         self._show_links()
         self.text.setFocus()
 
@@ -388,7 +422,12 @@ class EntryDialog(QDialog):
         self.link_list.clear()
         for link in self.links:
             other = link["other"]
-            arrow = "→" if link["outgoing"] else "←"
+            if link["kind"] == "link":
+                arrow = "→" if link["outgoing"] else "←"
+            elif link["outgoing"]:
+                arrow = "⛔ 等待" if other.status in UNFINISHED else "✅ 已解除：等待"
+            else:
+                arrow = "⛔ 卡住"
             item = QListWidgetItem(f"{arrow} 【{other.summary}】　{STATUS_LABELS[other.status]}　{other.date}")
             item.setToolTip(other.category or "未分類")
             self.link_list.addItem(item)
@@ -396,23 +435,34 @@ class EntryDialog(QDialog):
             self.link_list.addItem("（還沒有連結）")
         self.remove_link_btn.setEnabled(bool(self.links))
 
-    def pick_link(self) -> bool:
+    def pick_link(self, kind: str = "link") -> bool:
         from .link_picker import LinkPicker  # 避免循環匯入
 
         source = self.entry or self.follow_up_of
         exclude = [source.id] if source else []
-        exclude += [link["other"].id for link in self.links]
-        picker = LinkPicker(self.db, exclude, self)
+        exclude += [link["other"].id for link in self.links if link["kind"] == kind]
+        if kind == "block":
+            picker = LinkPicker(self.db, exclude, self, title="被哪件工作卡住？", ok_text="被它卡住")
+        else:
+            picker = LinkPicker(self.db, exclude, self)
         if picker.exec() != QDialog.Accepted or picker.selected_id() is None:
             return False
-        self.add_link(picker.selected_id())
+        self.add_link(picker.selected_id(), kind)
         return True
 
-    def add_link(self, entry_id: int):
+    def pick_blocker(self) -> bool:
+        return self.pick_link("block")
+
+    def add_link(self, entry_id: int, kind: str = "link"):
         other = self.db.get_entry(entry_id)
         if other is not None:
-            self.links.append({"uuid": None, "other": other, "outgoing": True})
+            self.links.append({"uuid": None, "kind": kind, "other": other, "outgoing": True})
             self._show_links()
+
+    def pending_blockers(self) -> list[Entry]:
+        """畫面上（含還沒存檔的）卡住這件工作、還沒完成的工作。"""
+        return [l["other"] for l in self.links if l["kind"] == "block" and l["outgoing"]
+                and l["other"].status in UNFINISHED]
 
     def remove_selected_link(self):
         row = self.link_list.currentRow()
@@ -429,7 +479,7 @@ class EntryDialog(QDialog):
         for link in self.links:
             if link["uuid"] is None:
                 try:
-                    self.db.add_link(entry_id, link["other"].id)
+                    self.db.add_link(entry_id, link["other"].id, link["kind"])
                 except ValueError:  # 同一件工作或已經連過：不重複建立
                     pass
 
@@ -536,6 +586,10 @@ class EntryDialog(QDialog):
             QMessageBox.warning(self, "時段不正確", str(e))
             self.start_edit.setFocus()
             return
+        status = self.status_group.checkedButton().property("status")
+        before = self.entry.status if self.entry else None
+        if status != before and not confirm_blocked(self, self.pending_blockers(), status):
+            return
         images = []
         for item in self.strip.items:
             if item.image is not None:
@@ -557,11 +611,12 @@ class EntryDialog(QDialog):
         entry.start_date, entry.start, entry.end_date, entry.end = span
         entry.title = title
         entry.text = text
-        entry.status = self.status_group.checkedButton().property("status")
+        entry.status = status
         entry.priority = self.priority_box.currentData()
         entry.tags = self.tag_edit.tags()
         entry.images = images
         entry_id = self.db.save_entry(entry)
         self._save_links(entry_id)
+        notify_unblocked(self, self.db, entry_id, before)
         self.saved.emit(entry_id)
         self.accept()

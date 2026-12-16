@@ -7,7 +7,7 @@ from pathlib import Path
 from PIL import Image as PILImage, ImageOps
 
 from .changes import EntryChange, change_for, format_change_lines
-from .db import DEFAULT_PRIORITY, STATUS_LABELS, Database, Entry, hours_text, roll_up, span_text
+from .db import DEFAULT_PRIORITY, STATUS_LABELS, UNFINISHED, Database, Entry, hours_text, roll_up, span_text
 
 _INVALID_CHARS = re.compile(r'[\\/:*?"<>|\s\x00-\x1f]+')
 _GENERATED_FILE = re.compile(r"^\d{2,}_.+\.(png|jpg)$", re.IGNORECASE)
@@ -82,12 +82,25 @@ def format_entry_line(entry: Entry, image_refs: list[str], since: str | None = N
 
 
 def link_line(db: Database, entry: Entry) -> str:
-    """「\n  🔗 關聯：【A】（進行中）、【B】（完成）」：這件工作連到的與被連到的工作（含開頭換行）；沒有連結時空字串。"""
+    """這件工作的連結（含開頭換行），沒有就空字串：
+    「  ⛔ 等待：【B】（進行中）」被還沒完成的工作卡住；「  ⛔ 卡住：【C】（待辦）」還沒完成的工作在等這件；
+    「  🔗 關聯：【A】（進行中）、【B】（完成）」互相關聯。已經解除的 block 不寫。"""
+    def names(links):
+        return "、".join(f"【{l.other.title or l.other.summary}】（{STATUS_LABELS[l.other.status]}）" for l in links)
+
     links = db.links_for(entry.id)
-    if not links:
-        return ""
-    names = "、".join(f"【{l.other.title or l.other.summary}】（{STATUS_LABELS[l.other.status]}）" for l in links)
-    return f"\n  🔗 關聯：{names}"
+    waiting = [l for l in links if l.waiting]
+    holding = [l for l in links if l.kind == "block" and not l.outgoing and l.other.status in UNFINISHED
+               and entry.status in UNFINISHED]
+    related = [l for l in links if l.kind == "link"]
+    text = ""
+    if waiting:
+        text += f"\n  ⛔ 等待：{names(waiting)}"
+    if holding:
+        text += f"\n  ⛔ 卡住：{names(holding)}"
+    if related:
+        text += f"\n  🔗 關聯：{names(related)}"
+    return text
 
 
 def image_definitions(definitions: list[str]) -> str:

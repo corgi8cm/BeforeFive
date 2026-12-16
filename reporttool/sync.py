@@ -12,7 +12,8 @@ bundle 是一個 zip（或同樣結構的資料夾）：
     2  分類是樹狀（uuid、parent、progress、priority）；紀錄的 category 是分類 uuid
     3  紀錄有起訖時間 start_time、end_time
     4  紀錄的時段有起訖日期 start_date、end_date（可以跨日，也可以和紀錄不同天）
-    5  紀錄之間的連結 links（兩端是紀錄的 uuid）
+    5  紀錄之間的連結 links（兩端是紀錄的 uuid），kind 只有 link
+    6  links 的 kind 多了 block（from 被 to 卡住）
 匯入第 1 版時會做和資料庫升級相同的轉換（第一個 tag 變成子分類）；
 匯入第 1、2 版時，起訖時間和資料庫升級一樣由 time 回推；第 1~3 版的起訖日期都是紀錄的日期。
 """
@@ -27,8 +28,9 @@ from .db import (
 )
 
 FORMAT = "reporttool-bundle"
-FORMAT_VERSION = 5
-SUPPORTED_VERSIONS = (1, 2, 3, 4, 5)
+FORMAT_VERSION = 6
+SUPPORTED_VERSIONS = (1, 2, 3, 4, 5, 6)
+LINK_KINDS_BY_VERSION = {5: ("link",)}  # 第 5 版只有 link；之後的版本照 LINK_KINDS
 LINK_KEYS = ("uuid", "from", "to", "kind", "created_at", "updated_at", "deleted_at")
 
 _TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
@@ -174,7 +176,8 @@ def validate(data: dict):
         _require(isinstance(link, dict) and isinstance(link.get("uuid"), str) and link["uuid"], "連結缺少 uuid")
         name = link["uuid"]
         _require(all(isinstance(link.get(k), str) and link[k] for k in ("from", "to")), f"連結 {name} 缺少兩端的紀錄")
-        _require(link.get("kind") in LINK_KINDS, f"連結 {name} 的種類不支援：{link.get('kind')}")
+        kinds = LINK_KINDS_BY_VERSION.get(data["version"], LINK_KINDS)
+        _require(link.get("kind") in kinds, f"連結 {name} 的種類不支援：{link.get('kind')}")
         _require(_TIME.match(link.get("created_at") or "") and _TIME.match(link.get("updated_at") or ""),
                  f"連結 {name} 的時間戳記格式錯誤")
         _require(link.get("deleted_at") is None or _TIME.match(link["deleted_at"]), f"連結 {name} deleted_at 格式錯誤")
