@@ -44,9 +44,31 @@ CATEGORY_COL, CONTENT_COL = 3, 5
 SIDE_NAME, SIDE_PRIORITY, SIDE_COUNT, SIDE_HOURS, SIDE_PROGRESS = 0, 1, 2, 3, 4
 
 
+def _time_key(entry: Entry) -> tuple:
+    return entry.start_date or entry.date, entry.start, entry.time, entry.id or 0
+
+
 def sort_entries(entries: list[Entry]) -> list[Entry]:
-    """同一層的紀錄：優先順序高（數字小）的在前，相同時依標題（沒有標題用內容第一行），再依時間。"""
-    return sorted(entries, key=same_level_key)
+    """同一層的紀錄：優先順序高（數字小）的在前，相同時依標題（沒有標題用內容第一行），再依時間。
+
+    同一件工作在這裡的幾則（前一則與追加的進度，carried_from 串起來的）綁成一組、依時間排在一起；
+    整組的位置照最新那則排，所以改了追加進度的優先度，整組一起移動，不會拆開。"""
+    by_id = {e.id: e for e in entries if e.id is not None}
+
+    def root(e: Entry):  # 這組最上面那則的 id（只沿著這一層裡有的紀錄往上找）
+        cur, seen = e, set()
+        while cur.carried_from in by_id and cur.id not in seen:
+            seen.add(cur.id)
+            cur = by_id[cur.carried_from]
+        return cur.id
+
+    groups: dict = {}
+    for i, e in enumerate(entries):
+        key = root(e) if e.id is not None else ("solo", i)
+        groups.setdefault(key, []).append(e)
+    clusters = [sorted(g, key=_time_key) for g in groups.values()]
+    clusters.sort(key=lambda g: (same_level_key(g[-1]), _time_key(g[0])))
+    return [e for g in clusters for e in g]
 
 
 @dataclass
