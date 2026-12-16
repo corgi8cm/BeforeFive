@@ -36,13 +36,14 @@ def latest_per_work(db: Database, entries: list[Entry], exclude_roots=()) -> lis
 class LinkPicker(QDialog):
     """exclude：不能選的紀錄 id（自己這件工作、已經連過的）；它們所在的整件工作都不列出。"""
 
-    def __init__(self, db: Database, exclude=(), parent=None, today: str | None = None):
+    def __init__(self, db: Database, exclude=(), parent=None, today: str | None = None,
+                 title: str = "連結到另一件工作", ok_text: str = "連結"):
         super().__init__(parent)
         self.db = db
         roots = db.root_map()
         self.exclude_roots = {roots.get(i, i) for i in exclude if i is not None}
         self.today = today or date.today().isoformat()
-        self.setWindowTitle("連結到另一件工作")
+        self.setWindowTitle(title)
         self.resize(720, 460)
 
         self.box = QLineEdit()
@@ -68,7 +69,7 @@ class LinkPicker(QDialog):
         self.results.currentItemChanged.connect(lambda *_: self._update_ok())
 
         self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        self.buttons.button(QDialogButtonBox.Ok).setText("連結")
+        self.buttons.button(QDialogButtonBox.Ok).setText(ok_text)
         self.buttons.button(QDialogButtonBox.Cancel).setText("取消")
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
@@ -85,7 +86,7 @@ class LinkPicker(QDialog):
         query = self.box.text().strip()
         if query:
             found = self.db.search(query)
-            self.hint.setText(f"找到 {{}} 件工作。雙擊或按「連結」選取。")
+            self.hint.setText(f"找到 {{}} 件工作。雙擊或按「{self.buttons.button(QDialogButtonBox.Ok).text()}」選取。")
         else:
             start = (date.fromisoformat(self.today) - timedelta(days=RECENT_DAYS)).isoformat()
             found = self.db.entries_between(start, self.today)

@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..changes import compare
-from ..db import STATUS_ICONS, STATUS_LABELS, Database, Entry, span_text
+from ..db import STATUS_ICONS, STATUS_LABELS, UNFINISHED, Database, Entry, span_text
 from .entry_dialog import STATUS_COLORS
 
 WEEKDAYS = "一二三四五六日"
@@ -96,21 +96,33 @@ def chain_html(db: Database, chain: list[Entry], current_id: int | None) -> str:
     return '<hr style="border:0; border-top:1px solid #ddd;">'.join(blocks)
 
 
+def link_label(link) -> str:
+    if link.kind == "link":
+        return "→ 連到" if link.outgoing else "← 被連結"
+    if link.outgoing:
+        return "⛔ 等待" if link.waiting else "✅ 已解除：等待過"
+    return "⛔ 卡住" if link.other.status in UNFINISHED else "卡住過"
+
+
 def links_html(db: Database, entry_id: int) -> str:
-    """這件工作的連結：→ 連到的、← 被連到的；點一下跳到那件工作最新的一則。沒有連結時空字串。"""
+    """這件工作的連結與 block：→ 連到的、← 被連到的、⛔ 等待（被卡住）、⛔ 卡住（別的工作在等它）；
+    點一下跳到那件工作最新的一則。還被卡住時底色是紅的。沒有連結時空字串。"""
     links = db.links_for(entry_id)
     if not links:
         return ""
+    waiting = [l for l in links if l.waiting]
     rows = []
-    for link in links:
+    for link in sorted(links, key=lambda l: (not l.waiting, l.kind != "block")):  # 還在等的放最上面
         other = link.other
-        arrow = "→ 連到" if link.outgoing else "← 被連結"
+        arrow = link_label(link)
         color = STATUS_COLORS[other.status]
         rows.append(f'{arrow}　<a href="entry:{other.id}">【{escape(other.summary)}】</a>'
                     f'　<span style="color:{color};">{STATUS_ICONS[other.status]} {STATUS_LABELS[other.status]}</span>'
                     f'　<span style="color:#888;">{other.date[5:]}　{escape(other.category or "未分類")}</span>')
-    return ('<table width="100%" cellpadding="6" style="background:#eef4ff;"><tr><td>'
-            f'<b>🔗 連結（{len(links)}）</b><br>' + "<br>".join(rows) + '</td></tr></table>')
+    title = f"⛔ 還在等 {len(waiting)} 件工作" if waiting else "🔗 連結"
+    background = "#fdeaea" if waiting else "#eef4ff"
+    return (f'<table width="100%" cellpadding="6" style="background:{background};"><tr><td>'
+            f'<b>{title}（共 {len(links)} 個連結）</b><br>' + "<br>".join(rows) + '</td></tr></table>')
 
 
 class HistoryPreview(QWidget):

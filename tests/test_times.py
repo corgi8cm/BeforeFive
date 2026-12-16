@@ -165,7 +165,7 @@ def test_unknown_version_rejected(tmp_path):
     """2.x 的 SUPPORTED_VERSIONS 是 (1, 2)、3.0 是 (1, 2, 3)，讀到更新的版本會拒絕；這版也一樣。"""
     db = Database(tmp_path)
     data = snapshot(db)
-    data["version"] = 6
+    data["version"] = 7
     with pytest.raises(BundleError):
         merge(db, data, lambda rel: None)
 

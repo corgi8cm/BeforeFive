@@ -91,7 +91,7 @@ def test_sync_links_and_removal(db, tmp_path):
     ids = db.ids
     link_uuid = db.add_link(ids["bug"], ids["config"])
     data = snapshot(db)
-    assert data["version"] == 5 and [l["uuid"] for l in data["links"]] == [link_uuid]
+    assert data["version"] == 6 and [l["uuid"] for l in data["links"]] == [link_uuid]
     other = Database(tmp_path / "other")
     stats = merge(other, json.loads(json.dumps(data)), lambda rel: None)
     assert stats["links"] == 1
@@ -216,7 +216,7 @@ def test_preview_shows_links_and_jumps(qapp, db, tmp_path):
     win = MainWindow(db, load_settings(tmp_path / "config"))
     win.preview.show_entry(ids["doc"])
     text = win.preview.view.toPlainText()
-    assert "🔗 連結（1）" in text and "→ 連到 【改設定檔】 ✅ 完成 11-02 未分類" in text
+    assert "🔗 連結（共 1 個連結）" in text and "→ 連到 【改設定檔】 ✅ 完成 11-02 未分類" in text
     win.preview.show_entry(ids["config"])
     assert "← 被連結 【寫文件】" in win.preview.view.toPlainText()
     win.preview._anchor_clicked(QUrl(f"entry:{ids['doc']}"))  # 點連結：跳到那筆紀錄
