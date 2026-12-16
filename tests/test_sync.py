@@ -81,7 +81,7 @@ def test_export_import_zip(tmp_path):
     assert [e.text for e in b.history(second.id)] == ["第一天"]
     assert "專案B" in [n for _, n in b.categories()] and "t2" in b.all_tags()
 
-    assert import_bundle(b, path) == {"added": 0, "updated": 0, "deleted": 0, "categories": 0}  # 重複匯入沒影響
+    assert import_bundle(b, path) == {"added": 0, "updated": 0, "deleted": 0, "categories": 0, "links": 0}  # 重複匯入沒影響
 
 
 def test_two_devices_converge(tmp_path):

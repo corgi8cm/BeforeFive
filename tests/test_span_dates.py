@@ -243,7 +243,7 @@ def test_migrates_v9_database(tmp_path):
     db.conn.commit()
     db.close()
     db = Database(tmp_path)
-    assert db.conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 10
+    assert db.conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     (e,) = db.entries_for_date(DATE)
     assert span(e) == (DATE, "09:00", DATE, "10:00") and (e.start_date, e.end_date) == (DATE, DATE)
     assert db.conn.execute("SELECT id, updated_at FROM entries").fetchall() == before
@@ -251,7 +251,7 @@ def test_migrates_v9_database(tmp_path):
 
 def test_bundle_round_trip_with_dates(carried, tmp_path):
     data = snapshot(carried)
-    assert data["version"] == 4
+    assert data["version"] == 5
     dst = Database(tmp_path / "other")
     merge(dst, data, lambda rel: None)
     assert snapshot(dst)["entries"] == data["entries"]

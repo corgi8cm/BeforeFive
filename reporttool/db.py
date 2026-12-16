@@ -29,7 +29,8 @@ LEGACY_STATUSES = {"blocked": "todo"}  # 舊版的「卡住」改成「待辦」
 DEFAULT_CATEGORIES = ("開發", "會議", "支援", "行政", "其他")
 PRIORITIES = (1, 2, 3, 4, 5)  # 1 最優先
 DEFAULT_PRIORITY = 3
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
+LINK_KINDS = ("link",)  # 紀錄之間的關係：link＝互相關聯
 CATEGORY_SEP = " › "
 CATEGORY_NAMESPACE = uuid.UUID("7d4f2a3e-5b1c-4e8a-9f60-2c3d4e5f6a7b")
 
@@ -119,6 +120,15 @@ class Image:
     path: str  # 相對於 data_dir
     original_name: str = ""
     include: bool = True
+
+
+@dataclass
+class Link:
+    """兩件工作之間的連結（對這一邊來說）。連結存的是當時那兩則紀錄的 uuid，顯示時換成整件工作。"""
+    uuid: str
+    kind: str
+    outgoing: bool  # True：這件工作連到對方；False：對方連到這件工作
+    other: "Entry"  # 對方那件工作最新的一則
 
 
 @dataclass
@@ -403,7 +413,7 @@ class Database:
         steps = {1: self._migrate_v1, 2: self._migrate_v2, 3: self._migrate_v3,
                  4: self._migrate_v4, 5: self._migrate_v5, 6: self._migrate_v6,
                  7: self._migrate_v7, 8: self._migrate_v8, 9: self._migrate_v9,
-                 10: self._migrate_v10}
+                 10: self._migrate_v10, 11: self._migrate_v11}
         has_entries = self.conn.execute("SELECT 1 FROM entries LIMIT 1").fetchone() is not None
         if version < 6 and has_entries:  # 分類改成樹狀是較大的改動，升級前先留一份備份
             self.conn.commit()
@@ -525,6 +535,16 @@ class Database:
         self.conn.execute("ALTER TABLE entries ADD COLUMN start_date TEXT NOT NULL DEFAULT ''")
         self.conn.execute("ALTER TABLE entries ADD COLUMN end_date TEXT NOT NULL DEFAULT ''")
         self.conn.execute("UPDATE entries SET start_date=date, end_date=date")
+
+    def _migrate_v11(self):
+        """紀錄之間的連結（4.0.0）。兩端都是紀錄的 uuid；刪除留 tombstone，同步時以 uuid 對應。"""
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS links ("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT, uuid TEXT NOT NULL UNIQUE,"
+            " from_uuid TEXT NOT NULL, to_uuid TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'link',"
+            " created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_links_from ON links(from_uuid)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_links_to ON links(to_uuid)")
 
     @property
     def device_id(self) -> str:
@@ -743,6 +763,66 @@ class Database:
                 seen.add(top)
             roots[i] = top
         return roots
+
+    # ---- 連結 ----
+
+    def _link_ends(self):
+        """（{紀錄 uuid: 那件工作的 root id}, root_map）。"""
+        roots = self.root_map()
+        ids = {r["uuid"]: r["id"] for r in self.conn.execute("SELECT id, uuid FROM entries")}
+        return {u: roots.get(i, i) for u, i in ids.items()}, roots
+
+    def links_for(self, entry_id: int | None) -> list[Link]:
+        """這件工作（整條延續鏈）的所有連結：連到別的工作的，以及被別的工作連到的。
+        對方顯示成那件工作最新的一則；對方整件都被刪除的不列出。依對方最新那則的日期，新的在前。"""
+        if entry_id is None:
+            return []
+        work_of, roots = self._link_ends()
+        mine = roots.get(entry_id, entry_id)
+        result, seen = [], set()
+        for r in self.conn.execute(f"SELECT * FROM links WHERE {LIVE} ORDER BY created_at, id").fetchall():
+            a, b = work_of.get(r["from_uuid"]), work_of.get(r["to_uuid"])
+            if a == mine and b is not None and b != mine:
+                other, outgoing = b, True
+            elif b == mine and a is not None and a != mine:
+                other, outgoing = a, False
+            else:
+                continue
+            if (r["kind"], other) in seen:
+                continue
+            chain = self.chain(other)
+            if chain:
+                seen.add((r["kind"], other))
+                result.append(Link(r["uuid"], r["kind"], outgoing, chain[-1]))
+        result.sort(key=lambda l: (l.other.date, l.other.start_date, l.other.start, l.other.id), reverse=True)
+        return result
+
+    def add_link(self, from_id: int, to_id: int, kind: str = "link") -> str:
+        """from_id 那件工作連到 to_id 那件工作，回傳連結的 uuid。同一件工作、已經連過（不管方向）時 ValueError。"""
+        if kind not in LINK_KINDS:
+            raise ValueError(f"不支援的連結種類：{kind}")
+        a, b = self.get_entry(from_id), self.get_entry(to_id)
+        if a is None or b is None:
+            raise ValueError("紀錄不存在")
+        roots = self.root_map()
+        if roots.get(a.id, a.id) == roots.get(b.id, b.id):
+            raise ValueError("不能連到同一件工作")
+        if any(l.kind == kind and roots.get(l.other.id, l.other.id) == roots.get(b.id, b.id)
+               for l in self.links_for(a.id)):
+            raise ValueError(f"已經連到【{b.summary}】了")
+        now, link_uuid = utc_now(), new_uuid()
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO links (uuid, from_uuid, to_uuid, kind, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (link_uuid, a.uuid, b.uuid, kind, now, now))
+        return link_uuid
+
+    def remove_link(self, link_uuid: str):
+        """移除連結（兩邊都不再顯示），留 tombstone 讓同步帶到別台。"""
+        now = utc_now()
+        with self.conn:
+            self.conn.execute(f"UPDATE links SET deleted_at=?, updated_at=? WHERE uuid=? AND {LIVE}",
+                              (now, now, link_uuid))
 
     def counted_minutes(self, entries: list[Entry]) -> dict[int, int]:
         """見 counted_minutes()：同一件工作起訖相同的紀錄只算一次。"""

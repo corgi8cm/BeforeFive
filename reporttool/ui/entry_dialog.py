@@ -8,7 +8,7 @@ from PySide6.QtCore import QDate, QModelIndex, Qt, Signal
 from PySide6.QtGui import QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QCompleter, QDateEdit, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QToolButton, QVBoxLayout, QWidget,
+    QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QToolButton, QVBoxLayout, QWidget,
 )
 
 from ..db import (
@@ -254,7 +254,7 @@ class EntryDialog(QDialog):
             title = "快速記錄"
         self.setWindowTitle(f"{title}（{self.entry_date}）")
         self.setAcceptDrops(True)
-        self.resize(600, 500)
+        self.resize(600, 580)
 
         self.title_edit = QLineEdit()
         self.title_edit.setPlaceholderText("標題（可省略）")
@@ -321,6 +321,27 @@ class EntryDialog(QDialog):
 
         self.strip = ImageStrip()
 
+        # 連結：連到別的工作（整件工作，之後帶入、追加進度都還連著）；存檔時才寫入
+        self.links: list[dict] = []  # {"uuid": 既有連結的 uuid 或 None（新加的）, "other": Entry, "outgoing": bool}
+        self.removed_links: list[str] = []
+        self.link_list = QListWidget()
+        self.link_list.setMaximumHeight(64)
+        self.link_list.setToolTip("→ 這件工作連到的；← 連到這件工作的。兩邊都看得到，在任一邊移除就兩邊都沒了")
+        add_link = QPushButton("加入連結…")
+        add_link.setAutoDefault(False)
+        add_link.clicked.connect(self.pick_link)
+        self.remove_link_btn = QPushButton("移除連結")
+        self.remove_link_btn.setAutoDefault(False)
+        self.remove_link_btn.clicked.connect(self.remove_selected_link)
+        link_buttons = QVBoxLayout()
+        link_buttons.addWidget(add_link)
+        link_buttons.addWidget(self.remove_link_btn)
+        link_buttons.addStretch()
+        link_row = QHBoxLayout()
+        link_row.addWidget(QLabel("🔗 連結"), 0, Qt.AlignTop)
+        link_row.addWidget(self.link_list, 1)
+        link_row.addLayout(link_buttons)
+
         attach = QPushButton("附加圖片…")
         attach.setAutoDefault(False)
         attach.clicked.connect(self._pick_files)
@@ -347,6 +368,7 @@ class EntryDialog(QDialog):
         layout.addLayout(span_row)
         layout.addLayout(tag_row)
         layout.addLayout(chips)
+        layout.addLayout(link_row)
         layout.addWidget(self.strip)
         layout.addLayout(bottom)
 
@@ -354,7 +376,62 @@ class EntryDialog(QDialog):
             QShortcut(QKeySequence(seq), self, activated=self.save)
 
         self._load(entry)
+        source = entry or follow_up_of  # 追加進度是同一件工作，沿用它的連結
+        for link in (db.links_for(source.id) if source else []):
+            self.links.append({"uuid": link.uuid, "other": link.other, "outgoing": link.outgoing})
+        self._show_links()
         self.text.setFocus()
+
+    # ---- 連結 ----
+
+    def _show_links(self):
+        self.link_list.clear()
+        for link in self.links:
+            other = link["other"]
+            arrow = "→" if link["outgoing"] else "←"
+            item = QListWidgetItem(f"{arrow} 【{other.summary}】　{STATUS_LABELS[other.status]}　{other.date}")
+            item.setToolTip(other.category or "未分類")
+            self.link_list.addItem(item)
+        if not self.links:
+            self.link_list.addItem("（還沒有連結）")
+        self.remove_link_btn.setEnabled(bool(self.links))
+
+    def pick_link(self) -> bool:
+        from .link_picker import LinkPicker  # 避免循環匯入
+
+        source = self.entry or self.follow_up_of
+        exclude = [source.id] if source else []
+        exclude += [link["other"].id for link in self.links]
+        picker = LinkPicker(self.db, exclude, self)
+        if picker.exec() != QDialog.Accepted or picker.selected_id() is None:
+            return False
+        self.add_link(picker.selected_id())
+        return True
+
+    def add_link(self, entry_id: int):
+        other = self.db.get_entry(entry_id)
+        if other is not None:
+            self.links.append({"uuid": None, "other": other, "outgoing": True})
+            self._show_links()
+
+    def remove_selected_link(self):
+        row = self.link_list.currentRow()
+        if not self.links:
+            return
+        link = self.links.pop(row if 0 <= row < len(self.links) else 0)
+        if link["uuid"]:
+            self.removed_links.append(link["uuid"])
+        self._show_links()
+
+    def _save_links(self, entry_id: int):
+        for link_uuid in self.removed_links:
+            self.db.remove_link(link_uuid)
+        for link in self.links:
+            if link["uuid"] is None:
+                try:
+                    self.db.add_link(entry_id, link["other"].id)
+                except ValueError:  # 同一件工作或已經連過：不重複建立
+                    pass
 
     def _history_label(self) -> QLabel | None:
         """延續的工作在上方列出先前進度（最近 5 筆）。"""
@@ -485,5 +562,6 @@ class EntryDialog(QDialog):
         entry.tags = self.tag_edit.tags()
         entry.images = images
         entry_id = self.db.save_entry(entry)
+        self._save_links(entry_id)
         self.saved.emit(entry_id)
         self.accept()

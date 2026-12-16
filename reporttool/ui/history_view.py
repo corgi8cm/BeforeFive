@@ -3,7 +3,7 @@ from datetime import date as Date
 from html import escape
 
 from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox, QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QSplitter, QTextBrowser,
     QVBoxLayout, QWidget,
@@ -96,9 +96,27 @@ def chain_html(db: Database, chain: list[Entry], current_id: int | None) -> str:
     return '<hr style="border:0; border-top:1px solid #ddd;">'.join(blocks)
 
 
+def links_html(db: Database, entry_id: int) -> str:
+    """這件工作的連結：→ 連到的、← 被連到的；點一下跳到那件工作最新的一則。沒有連結時空字串。"""
+    links = db.links_for(entry_id)
+    if not links:
+        return ""
+    rows = []
+    for link in links:
+        other = link.other
+        arrow = "→ 連到" if link.outgoing else "← 被連結"
+        color = STATUS_COLORS[other.status]
+        rows.append(f'{arrow}　<a href="entry:{other.id}">【{escape(other.summary)}】</a>'
+                    f'　<span style="color:{color};">{STATUS_ICONS[other.status]} {STATUS_LABELS[other.status]}</span>'
+                    f'　<span style="color:#888;">{other.date[5:]}　{escape(other.category or "未分類")}</span>')
+    return ('<table width="100%" cellpadding="6" style="background:#eef4ff;"><tr><td>'
+            f'<b>🔗 連結（{len(links)}）</b><br>' + "<br>".join(rows) + '</td></tr></table>')
+
+
 class HistoryPreview(QWidget):
     """主視窗清單下方的預覽：選取一筆紀錄，顯示它的完整內容；延續的工作顯示整條歷程。"""
     open_history = Signal(int)
+    open_entry = Signal(int)  # 點了連結：跳到那筆紀錄
 
     EMPTY = "選取一筆紀錄，這裡會顯示完整內容；延續的工作會列出每一天的進度（新的在上面）。"
 
@@ -111,7 +129,8 @@ class HistoryPreview(QWidget):
         self.open_btn = QPushButton("在新視窗查看歷程…")
         self.open_btn.clicked.connect(lambda: self.entry_id and self.open_history.emit(self.entry_id))
         self.view = QTextBrowser()
-        self.view.setOpenExternalLinks(True)
+        self.view.setOpenLinks(False)  # 連結自己處理：entry: 跳到紀錄，其他（附圖）用系統開啟
+        self.view.anchorClicked.connect(self._anchor_clicked)
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
         top.addWidget(self.header, 1)
@@ -136,7 +155,14 @@ class HistoryPreview(QWidget):
             self.header.setText(f"這件工作的歷程（{len(chain)} 則，新的在上面{extra}）")
         else:
             self.header.setText("預覽")
-        self.view.setHtml(chain_html(self.db, chain, entry_id if len(chain) > 1 else None))
+        self.view.setHtml(links_html(self.db, entry_id) + chain_html(self.db, chain, entry_id if len(chain) > 1 else None))
+
+    def _anchor_clicked(self, url: QUrl):
+        if url.scheme() == "entry":
+            if url.path().isdigit():
+                self.open_entry.emit(int(url.path()))
+        else:
+            QDesktopServices.openUrl(url)
 
 
 class HistoryDialog(QDialog):

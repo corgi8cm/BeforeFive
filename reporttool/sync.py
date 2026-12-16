@@ -12,6 +12,7 @@ bundle 是一個 zip（或同樣結構的資料夾）：
     2  分類是樹狀（uuid、parent、progress、priority）；紀錄的 category 是分類 uuid
     3  紀錄有起訖時間 start_time、end_time
     4  紀錄的時段有起訖日期 start_date、end_date（可以跨日，也可以和紀錄不同天）
+    5  紀錄之間的連結 links（兩端是紀錄的 uuid）
 匯入第 1 版時會做和資料庫升級相同的轉換（第一個 tag 變成子分類）；
 匯入第 1、2 版時，起訖時間和資料庫升級一樣由 time 回推；第 1~3 版的起訖日期都是紀錄的日期。
 """
@@ -21,13 +22,14 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 from .db import (
-    DEFAULT_PRIORITY, LEGACY_STATUSES, LIVE, PRIORITIES, STATUSES, Database, category_uuid, check_times, snap_clock,
+    DEFAULT_PRIORITY, LEGACY_STATUSES, LINK_KINDS, LIVE, PRIORITIES, STATUSES, Database, category_uuid, check_times, snap_clock,
     convert_first_tags, utc_now,
 )
 
 FORMAT = "reporttool-bundle"
-FORMAT_VERSION = 4
-SUPPORTED_VERSIONS = (1, 2, 3, 4)
+FORMAT_VERSION = 5
+SUPPORTED_VERSIONS = (1, 2, 3, 4, 5)
+LINK_KEYS = ("uuid", "from", "to", "kind", "created_at", "updated_at", "deleted_at")
 
 _TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -96,7 +98,13 @@ def snapshot(db: Database) -> dict:
         "exported_at": utc_now(),
         "categories": categories,
         "entries": entries,
+        "links": [_link_record(r) for r in db.conn.execute("SELECT * FROM links ORDER BY id")],
     }
+
+
+def _link_record(row) -> dict:
+    return {"uuid": row["uuid"], "from": row["from_uuid"], "to": row["to_uuid"], "kind": row["kind"],
+            "created_at": row["created_at"], "updated_at": row["updated_at"], "deleted_at": row["deleted_at"]}
 
 
 def export_bundle(db: Database, path) -> Path:
@@ -161,6 +169,15 @@ def validate(data: dict):
         _require(e.get("category") is None or isinstance(e["category"], str), f"紀錄 {name} 的分類格式錯誤")
         for img in e.get("images", []):
             _require(_IMAGE_PATH.match(img.get("path") or ""), f"紀錄 {name} 的圖片路徑不合法：{img.get('path')}")
+    _require(isinstance(data.get("links", []), list), "連結格式錯誤")
+    for link in data.get("links", []):
+        _require(isinstance(link, dict) and isinstance(link.get("uuid"), str) and link["uuid"], "連結缺少 uuid")
+        name = link["uuid"]
+        _require(all(isinstance(link.get(k), str) and link[k] for k in ("from", "to")), f"連結 {name} 缺少兩端的紀錄")
+        _require(link.get("kind") in LINK_KINDS, f"連結 {name} 的種類不支援：{link.get('kind')}")
+        _require(_TIME.match(link.get("created_at") or "") and _TIME.match(link.get("updated_at") or ""),
+                 f"連結 {name} 的時間戳記格式錯誤")
+        _require(link.get("deleted_at") is None or _TIME.match(link["deleted_at"]), f"連結 {name} deleted_at 格式錯誤")
 
 
 # ---- 合併 ----
@@ -389,10 +406,30 @@ def _derive_start_times(db: Database, uuids: list[str]):
             db.conn.execute("UPDATE entries SET start_time=? WHERE id=?", (start, row["id"]))
 
 
+def _merge_links(db: Database, links: list[dict], stats: dict):
+    """連結以 uuid 對應，updated_at 較新的勝出（移除也是一種更新）。兩端的紀錄不在本機也先留著，之後同步進來就接得上。"""
+    for link in links:
+        incoming = {k: link.get(k) for k in LINK_KEYS}
+        row = db.conn.execute("SELECT * FROM links WHERE uuid=?", (link["uuid"],)).fetchone()
+        if row is None:
+            db.conn.execute(
+                "INSERT INTO links (uuid, from_uuid, to_uuid, kind, created_at, updated_at, deleted_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (incoming["uuid"], incoming["from"], incoming["to"], incoming["kind"], incoming["created_at"],
+                 incoming["updated_at"], incoming["deleted_at"]))
+            stats["links"] += 1
+        elif _incoming_wins(_link_record(row), incoming):
+            db.conn.execute(
+                "UPDATE links SET from_uuid=?, to_uuid=?, kind=?, created_at=?, updated_at=?, deleted_at=? WHERE id=?",
+                (incoming["from"], incoming["to"], incoming["kind"], incoming["created_at"], incoming["updated_at"],
+                 incoming["deleted_at"], row["id"]))
+            stats["links"] += 1
+
+
 def merge(db: Database, data: dict, read_image) -> dict:
     """把另一台裝置的 snapshot 合併進本機。read_image(相對路徑) 回傳圖片內容 bytes，沒有則 None。"""
     validate(data)
-    stats = {"added": 0, "updated": 0, "deleted": 0, "categories": 0}
+    stats = {"added": 0, "updated": 0, "deleted": 0, "categories": 0, "links": 0}
     removed_files = []
     legacy = data["version"] == 1
     with db.conn:
@@ -418,6 +455,7 @@ def merge(db: Database, data: dict, read_image) -> dict:
                     "UPDATE entries SET carried_from=COALESCE((SELECT id FROM entries WHERE uuid=?), carried_from)"
                     " WHERE uuid=?",
                     (e["carried_from"], e["uuid"]))
+        _merge_links(db, data.get("links", []), stats)
     db._remove_files(removed_files)
     return stats
 
